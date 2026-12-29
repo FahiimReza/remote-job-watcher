@@ -4,6 +4,11 @@ on:
   schedule:
     - cron: "55 */6 * * *"
   workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Print matches without posting to Discord or updating seen_jobs.json"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -29,13 +34,21 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
+      - name: Run unit tests
+        run: python -m unittest discover -s tests -v
+
       - name: Check for new remote jobs
         env:
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
-        run: python job_watcher.py
+        run: |
+          if [ "${{ inputs.dry_run }}" = "true" ]; then
+            python job_watcher.py --dry-run
+          else
+            python job_watcher.py
+          fi
 
       - name: Commit updated seen jobs
-        if: always()
+        if: always() && inputs.dry_run != true
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"

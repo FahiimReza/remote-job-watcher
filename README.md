@@ -1,9 +1,9 @@
 # Remote Job Watcher
 
-A Discord-only job watcher that runs for free in GitHub Actions. Every 6 hours it checks [Remotive](https://remotive.com/api/remote-jobs) and [Arbeitnow](https://www.arbeitnow.com/api/job-board-api) for new remote roles, keeps entry-level / junior technical matches, and posts them to a Discord webhook.
+A Discord-only job watcher that runs for free in GitHub Actions. Every 6 hours it checks [Remotive](https://remotive.com/api/remote-jobs), [Arbeitnow](https://www.arbeitnow.com/api/job-board-api), [RemoteOK](https://remoteok.com/api), [Jobicy](https://jobicy.com/api/v2/remote-jobs), and [Himalayas](https://himalayas.app/jobs/api) for new remote roles, keeps entry-level / junior technical and business-development matches, and posts them to a Discord webhook.
 
 - Discord is the only notification channel; no email or other chat-platform integrations.
-- At most **15 job alerts per run**, sent in Discord-safe batches of **10 embeds** per webhook message.
+- At most **15 job alerts per run**, picked from level-signalled matches first, then category order, sent in Discord-safe batches of **10 embeds** per webhook message.
 - Only non-matching jobs and successfully delivered matches are saved to `seen_jobs.json`; overflow matches are retried on a later run.
 - Free to run: public repositories get unlimited GitHub Actions minutes; private repositories use the monthly free allowance.
 
@@ -12,7 +12,9 @@ A Discord-only job watcher that runs for free in GitHub Actions. Every 6 hours i
 ```text
 .
 ├── .github/workflows/job_watcher.yml
+├── .gitignore
 ├── job_watcher.py
+├── tests/test_match.py
 ├── README.md
 ├── requirements.txt
 └── seen_jobs.json
@@ -43,6 +45,7 @@ python -m venv .venv
 # Windows: .venv\Scripts\activate
 # macOS/Linux: source .venv/bin/activate
 pip install -r requirements.txt
+python -m unittest discover -s tests -v
 python job_watcher.py --dry-run
 ```
 
@@ -64,7 +67,9 @@ DISCORD_WEBHOOK_URL="https://discord.com/api/webhooks/..." python job_watcher.py
 1. Open the repository's **Actions** tab.
 2. Select **Remote Job Watcher** in the left sidebar.
 3. Click **Run workflow**, choose the `main` branch, and click **Run workflow** again to confirm.
-4. Open the run and check the **Check for new remote jobs** step. The workflow commits the updated `seen_jobs.json` back to the repository when its contents change.
+4. Open the run and check the **Check for new remote jobs** step. The workflow runs unit tests first, then the watcher, and commits the updated `seen_jobs.json` back to the repository when its contents change.
+
+The **Run workflow** form also has a **dry_run** checkbox: tick it to print matches in the Actions log without posting to Discord, changing `seen_jobs.json`, or committing anything.
 
 After that, the workflow runs automatically at minute 55 of every 6th hour (`55 */6 * * *`, UTC). You can also start it manually at any time from the Actions tab.
 
@@ -72,21 +77,27 @@ After that, the workflow runs automatically at minute 55 of every 6th hour (`55 
 
 A job is alerted when all of the following are true:
 
-1. Its title does **not** contain `senior`, `sr`, `staff`, `principal`, `lead`, `manager`, `director`, or `architect`.
-2. Its location is **not** restricted to a blocked region (`us only`, `usa only`, `united states only`, `uk only`, `canada only`, `eu only`, `europe only`, `germany only`, `emea only`).
-3. Its title, tags, job types, or description match at least one non-generic skill from the ML/Data, Full-Stack, Automation, Audio/AI, or Entry-Tech groups.
-4. It also has a level signal (`intern`, `internship`, `junior`, `entry level`, `entry-level`, `associate`, `part-time`, `part time`, `freelance`, `contract`) **or** matches at least two specific skills.
+1. Its title does **not** contain `senior`, `sr`, `staff`, `principal`, `lead`, `manager`, `director`, or `architect`. (`lead` inside `lead generation` / `lead gen` is a BD skill, not a seniority title and is not excluded.)
+2. Its location is **not** restricted to a blocked region (`us`, `usa`, `united states`, `uk`, `united kingdom`, `canada`, `eu`, `europe`, `european union`, `germany`, `emea`). Location strings are split into components, neutral words such as `remote` and `only` are stripped, worldwide / global strings always pass, and a role is blocked when every listed component is a blocked region (so `USA, Canada, USA timezones` is blocked, `Europe, Asia` is not).
+3. Its title, tags, job types, or description match at least one non-generic skill from the ML/Data, Full-Stack, Automation, Audio/AI, Entry-Tech, or Business Development groups. The Business Development group must be anchored by a hit in the title, tags, or job types; description matches alone cannot add that tag.
+4. It also has a level signal (`intern`, `internship`, `junior`, `entry level`, `entry-level`, `associate`, `representative`, `part-time`, `part time`, `freelance`, `contract`) **or** matches at least two specific skills.
 
-Generic keywords (`ai`, `search`, `audio`, `bot`, `sql`) never count toward the skill threshold. Arbeitnow jobs are only considered when the API marks them as remote, and every job URL must start with `http://` or `https://`.
+Generic keywords (`ai`, `search`, `audio`, `bot`, `sql`) never count toward the skill threshold. Arbeitnow pages are followed up to 5 pages (1,500 newest jobs) and only jobs the API marks as remote are considered. Every job URL must start with `http://` or `https://`.
+
+Before the 15-per-run cap is applied, matches are sorted: jobs with a level signal first, then by category order (ML/Data → Full-Stack → Automation → Audio/AI → Entry-Tech → Business Development), then title and company.
+
+Note: Remotive's free API currently returns only its 10 most recent jobs (delayed 24h), so most coverage comes from the other four sources.
 
 ## Files
 
 | File | Purpose |
 | --- | --- |
-| `job_watcher.py` | Fetches, filters, and delivers jobs; supports `--dry-run`. |
+| `job_watcher.py` | Fetches, filters, sorts, and delivers jobs; supports `--dry-run`. |
+| `tests/test_match.py` | Unit tests for matching, location blocking, sorting, parsers, pagination, and seen state. |
 | `requirements.txt` | Pins the only dependency, `requests==2.32.3`. |
-| `seen_jobs.json` | Durable seen-job IDs (deduplicated, capped at 1500 newest). |
-| `.github/workflows/job_watcher.yml` | Runs the watcher on a schedule and on demand, then commits state changes. |
+| `seen_jobs.json` | Durable seen-job IDs (deduplicated, capped at 1500 newest), stored beside the script. |
+| `.github/workflows/job_watcher.yml` | Runs tests and the watcher on a schedule and on demand (with a dry-run option), then commits state changes. |
+| `.gitignore` | Ignores Python caches and virtual environments. |
 | `README.md` | Setup and usage documentation. |
 
 ## Troubleshooting
@@ -94,4 +105,5 @@ Generic keywords (`ai`, `search`, `audio`, `bot`, `sql`) never count toward the 
 - **`DISCORD_WEBHOOK_URL is not set`**: Add the repository secret, or use `--dry-run` for local testing.
 - **No alerts on a scheduled run**: The logs show counts for fetched, unseen, matched, sent, and deferred jobs. If no jobs match, `seen_jobs.json` is unchanged.
 - **Discord rate limit**: A `429` response is honored by sleeping for Discord's `retry_after` value and retrying once.
-- **One job board is down**: The watcher logs a `[warn]` line, retries transient failures, and continues with the other source. The job fails visibly only if a Discord delivery cannot be completed.
+- **One job board is down**: The watcher logs a `[warn]` line, retries transient failures, and continues with the other sources. The job fails visibly only if a Discord delivery cannot be completed.
+- **Unit tests fail**: Run `python -m unittest discover -s tests -v` locally; no network access is needed.

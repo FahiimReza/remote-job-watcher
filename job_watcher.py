@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Find new entry-level / junior remote jobs and post a digest to Discord.
 
-Jobs are fetched from Remotive and Arbeitnow, filtered locally, and delivered
-through a single Discord webhook. Only jobs that were actually delivered (plus
-jobs that did not match) are written to ``seen_jobs.json``.
+Jobs are fetched from Remotive, Arbeitnow, RemoteOK, Jobicy, and Himalayas,
+filtered locally, and delivered through a single Discord webhook. Only jobs
+that were actually delivered (plus jobs that did not match) are written to
+``seen_jobs.json``.
 """
 
 from __future__ import annotations
@@ -25,12 +26,16 @@ import requests
 # Configuration
 # ---------------------------------------------------------------------------
 
-SEEN_FILE = Path("seen_jobs.json")
+SEEN_FILE = Path(__file__).resolve().parent / "seen_jobs.json"
 MAX_SEEN = 1500
 MAX_ALERTS_PER_RUN = 15
 USER_AGENT = "RemoteJobWatcher/1.0 (personal-undergrad-job-alerts)"
 REMOTIVE_URL = "https://remotive.com/api/remote-jobs"
 ARBEITNOW_URL = "https://www.arbeitnow.com/api/job-board-api"
+REMOTEOK_URL = "https://remoteok.com/api"
+JOBICY_URL = "https://jobicy.com/api/v2/remote-jobs?count=50"
+HIMALAYAS_URL = "https://himalayas.app/jobs/api?limit=50"
+ARBEITNOW_MAX_PAGES = 5
 
 REQUEST_TIMEOUT = 30
 API_MAX_RETRIES = 3
@@ -49,6 +54,7 @@ LEVEL_TERMS = (
     "entry level",
     "entry-level",
     "associate",
+    "representative",
     "part-time",
     "part time",
     "freelance",
@@ -135,7 +141,37 @@ SKILL_GROUPS: dict[str, tuple[str, ...]] = {
         "testing",
         "technical support",
     ),
+    "Business Development": (
+        "business development",
+        "sales development",
+        "sales representative",
+        "sales associate",
+        "sales executive",
+        "inside sales",
+        "account executive",
+        "account management",
+        "client acquisition",
+        "client relationship",
+        "client relationships",
+        "partnerships",
+        "partnership",
+        "lead generation",
+        "lead gen",
+        "prospecting",
+        "outbound",
+        "cold outreach",
+        "cold calling",
+        "b2b sales",
+        "saas sales",
+        "revenue growth",
+        "deal closing",
+        "sdr",
+        "bdr",
+    ),
 }
+
+TITLE_ANCHORED_GROUPS = {"Business Development"}
+CATEGORY_ORDER = {category: index for index, category in enumerate(SKILL_GROUPS)}
 
 GENERIC_TERMS = {"ai", "search", "audio", "bot", "sql"}
 
@@ -151,15 +187,18 @@ EXCLUDE_TITLE_TERMS = (
 )
 
 BLOCKED_LOCATIONS = (
-    "us only",
-    "usa only",
-    "united states only",
-    "uk only",
-    "canada only",
-    "eu only",
-    "europe only",
-    "germany only",
-    "emea only",
+    "us",
+    "usa",
+    "united states",
+    "united states of america",
+    "uk",
+    "united kingdom",
+    "canada",
+    "eu",
+    "europe",
+    "european union",
+    "germany",
+    "emea",
 )
 
 # ---------------------------------------------------------------------------
@@ -172,6 +211,14 @@ _SCRIPT_STYLE_RE = re.compile(
 )
 _HTML_TAG_RE = re.compile(r"</?[A-Za-z][^>]*>|<![^>]*>")
 _GENERIC_TERMS_SORTED = tuple(sorted(GENERIC_TERMS))
+_LOCATION_SPLIT_RE = re.compile(r"[,;/|()]|\bor\b")
+_WHOLE_WORLD_LOCATION_RE = re.compile(
+    r"(?<!\w)(?:worldwide|anywhere|global|all locations|any location|international)(?!\w)"
+)
+_NEUTRAL_LOCATION_RE = re.compile(
+    r"(?<!\w)(?:remote|hybrid|onsite|on site|work from home|wfh|only|timezones?"
+    r"|based|preferred)(?!\w)"
+)
 
 
 def _compile_term(term: str) -> re.Pattern[str]:
@@ -257,6 +304,33 @@ def _matching_terms(normalised_text: str, terms: Iterable[str]) -> list[str]:
     return [term for term in terms if _has_term(normalised_text, term)]
 
 
+def _location_is_blocked(location: str) -> bool:
+    """Return True when every region component names a blocked location.
+
+    Boards send different shapes: "US Only", "USA, Canada, USA timezones",
+    "Germany", "Remote, US", "Worldwide". Neutral words such as "remote" and
+    "only" are stripped; worldwide/global roles always pass; a multi-region
+    list passes if any component is outside the blocked set.
+    """
+    normalised = _normalise_for_matching(location)
+    if not normalised:
+        return False
+    if _WHOLE_WORLD_LOCATION_RE.search(normalised):
+        return False
+
+    components: list[str] = []
+    for raw_component in _LOCATION_SPLIT_RE.split(normalised):
+        cleaned = _NEUTRAL_LOCATION_RE.sub(" ", raw_component)
+        cleaned = _WHITESPACE_RE.sub(" ", cleaned).strip()
+        if cleaned:
+            components.append(cleaned)
+    if not components:
+        return False
+    return all(
+        _matching_terms(component, BLOCKED_LOCATIONS) for component in components
+    )
+
+
 def _is_valid_http_url(url: str) -> bool:
     return url.startswith(("https://", "http://"))
 
@@ -291,13 +365,17 @@ def match_job(job: Job) -> MatchResult | None:
     least two specific skill matches.
     """
     title = _normalise_for_matching(job.title)
-    if _matching_terms(title, EXCLUDE_TITLE_TERMS):
+    # "lead generation" is a BD skill, not a seniority title.
+    title_for_exclusion = re.sub(r"\blead\s+gen(?:eration)?\b", " ", title)
+    if _matching_terms(title_for_exclusion, EXCLUDE_TITLE_TERMS):
         return None
 
-    location = _normalise_for_matching(job.location)
-    if _matching_terms(location, BLOCKED_LOCATIONS):
+    if _location_is_blocked(job.location):
         return None
 
+    title_tags = _normalise_for_matching(
+        " ".join([job.title, *job.tags, *job.job_types])
+    )
     searchable = _normalise_for_matching(
         " ".join([job.title, *job.tags, *job.job_types, job.description])
     )
@@ -306,6 +384,12 @@ def match_job(job: Job) -> MatchResult | None:
     matched_skills: list[str] = []
     seen_skills: set[str] = set()
     for category, terms in SKILL_GROUPS.items():
+        # Description mentions alone are too noisy for BD; anchor the group
+        # to a title, tag, or job-type hit before matching the full text.
+        if category in TITLE_ANCHORED_GROUPS and not _matching_terms(
+            title_tags, terms
+        ):
+            continue
         category_hits: list[str] = []
         for term in terms:
             if term in GENERIC_TERMS or term in seen_skills:
@@ -338,6 +422,19 @@ def match_job(job: Job) -> MatchResult | None:
     )
 
 
+def sort_matches(matches: Sequence[MatchResult]) -> list[MatchResult]:
+    """Rank matches: level signal first, then category order, then title."""
+    return sorted(
+        matches,
+        key=lambda match: (
+            match.level_match is None,
+            CATEGORY_ORDER.get(match.primary_category, len(CATEGORY_ORDER)),
+            match.job.title.lower(),
+            match.job.company.lower(),
+        ),
+    )
+
+
 # ---------------------------------------------------------------------------
 # API fetching
 # ---------------------------------------------------------------------------
@@ -356,8 +453,8 @@ def build_session() -> requests.Session:
 
 def _get_json(
     session: requests.Session, url: str, source: str
-) -> dict[str, Any] | None:
-    """GET a JSON object, retrying transient failures up to three times."""
+) -> dict[str, Any] | list[Any] | None:
+    """GET a JSON object or array, retrying transient failures up to three times."""
     total_attempts = API_MAX_RETRIES + 1
     for attempt in range(total_attempts):
         try:
@@ -365,7 +462,7 @@ def _get_json(
             status = response.status_code
             if 200 <= status < 300:
                 payload = response.json()
-                if not isinstance(payload, dict):
+                if not isinstance(payload, (dict, list)):
                     raise ValueError("API returned a non-object JSON payload")
                 return payload
             if status in {408, 425, 429} or status >= 500:
@@ -393,7 +490,9 @@ def _get_json(
     return None
 
 
-def parse_remotive_jobs(payload: dict[str, Any]) -> list[Job]:
+def parse_remotive_jobs(payload: Any) -> list[Job]:
+    if not isinstance(payload, dict):
+        return []
     raw_jobs = payload.get("jobs")
     if not isinstance(raw_jobs, list):
         return []
@@ -430,7 +529,9 @@ def parse_remotive_jobs(payload: dict[str, Any]) -> list[Job]:
     return jobs
 
 
-def parse_arbeitnow_jobs(payload: dict[str, Any]) -> list[Job]:
+def parse_arbeitnow_jobs(payload: Any) -> list[Job]:
+    if not isinstance(payload, dict):
+        return []
     raw_jobs = payload.get("data")
     if not isinstance(raw_jobs, list):
         return []
@@ -466,6 +567,110 @@ def parse_arbeitnow_jobs(payload: dict[str, Any]) -> list[Job]:
     return jobs
 
 
+def parse_remoteok_jobs(payload: Any) -> list[Job]:
+    if not isinstance(payload, list):
+        return []
+
+    jobs: list[Job] = []
+    for item in payload:
+        if not isinstance(item, dict):
+            continue
+        # The first entry is RemoteOK's legal notice, not a job.
+        title = strip_html(item.get("position"))
+        if item.get("id") is None or not title:
+            continue
+        url = str(item.get("url") or item.get("apply_url") or "").strip()
+        if not _is_valid_http_url(url):
+            continue
+
+        jobs.append(
+            Job(
+                id=_make_job_id("remoteok", item.get("id"), url),
+                title=title,
+                company=strip_html(item.get("company")) or "Unknown company",
+                url=url,
+                location=strip_html(item.get("location")) or "Remote",
+                source="RemoteOK",
+                description=strip_html(item.get("description")),
+                tags=_as_text_list(item.get("tags")),
+            )
+        )
+    return jobs
+
+
+def parse_jobicy_jobs(payload: Any) -> list[Job]:
+    if not isinstance(payload, dict):
+        return []
+    raw_jobs = payload.get("jobs")
+    if not isinstance(raw_jobs, list):
+        return []
+
+    jobs: list[Job] = []
+    for item in raw_jobs:
+        if not isinstance(item, dict):
+            continue
+        url = str(item.get("url") or "").strip()
+        if not _is_valid_http_url(url):
+            continue
+
+        jobs.append(
+            Job(
+                id=_make_job_id("jobicy", item.get("id"), url),
+                title=strip_html(item.get("jobTitle")) or "Untitled role",
+                company=strip_html(item.get("companyName")) or "Unknown company",
+                url=url,
+                location=strip_html(item.get("jobGeo")) or "Remote",
+                source="Jobicy",
+                description=strip_html(
+                    item.get("jobDescription") or item.get("jobExcerpt")
+                ),
+                tags=_as_text_list(item.get("jobIndustry")),
+                job_types=_as_text_list(item.get("jobType")),
+            )
+        )
+    return jobs
+
+
+def parse_himalayas_jobs(payload: Any) -> list[Job]:
+    if not isinstance(payload, dict):
+        return []
+    raw_jobs = payload.get("jobs")
+    if not isinstance(raw_jobs, list):
+        return []
+
+    jobs: list[Job] = []
+    for item in raw_jobs:
+        if not isinstance(item, dict):
+            continue
+        url = str(item.get("applicationLink") or item.get("guid") or "").strip()
+        if not _is_valid_http_url(url):
+            continue
+        restrictions = _as_text_list(item.get("locationRestrictions"))
+        location = ", ".join(restrictions) if restrictions else "Worldwide"
+        tags = tuple(
+            tag.replace("-", " ") for tag in _as_text_list(item.get("categories"))
+        )
+
+        jobs.append(
+            Job(
+                id=_make_job_id(
+                    "himalayas",
+                    item.get("guid") or item.get("applicationLink"),
+                    url,
+                ),
+                title=strip_html(item.get("title")) or "Untitled role",
+                company=strip_html(item.get("companyName")) or "Unknown company",
+                url=url,
+                location=location,
+                source="Himalayas",
+                description=strip_html(item.get("description")),
+                tags=tags,
+                job_types=_as_text_list(item.get("employmentType")),
+            )
+        )
+    return jobs
+
+
 def fetch_remotive_jobs(session: requests.Session) -> list[Job]:
     payload = _get_json(session, REMOTIVE_URL, "Remotive")
     if payload is None:
@@ -474,15 +679,57 @@ def fetch_remotive_jobs(session: requests.Session) -> list[Job]:
 
 
 def fetch_arbeitnow_jobs(session: requests.Session) -> list[Job]:
-    payload = _get_json(session, ARBEITNOW_URL, "Arbeitnow")
+    """Follow Arbeitnow's pagination up to ARBEITNOW_MAX_PAGES pages."""
+    jobs: list[Job] = []
+    url: str | None = ARBEITNOW_URL
+    for page in range(ARBEITNOW_MAX_PAGES):
+        if not url:
+            break
+        payload = _get_json(session, url, f"Arbeitnow page {page + 1}")
+        if payload is None:
+            break
+        if isinstance(payload, dict) and isinstance(payload.get("data"), list):
+            jobs.extend(parse_arbeitnow_jobs(payload))
+        else:
+            break
+        links = payload.get("links") if isinstance(payload, dict) else None
+        next_url = links.get("next") if isinstance(links, dict) else None
+        if not isinstance(next_url, str) or not _is_valid_http_url(next_url):
+            break
+        url = next_url
+    return jobs
+
+
+def fetch_remoteok_jobs(session: requests.Session) -> list[Job]:
+    payload = _get_json(session, REMOTEOK_URL, "RemoteOK")
     if payload is None:
         return []
-    return parse_arbeitnow_jobs(payload)
+    return parse_remoteok_jobs(payload)
+
+
+def fetch_jobicy_jobs(session: requests.Session) -> list[Job]:
+    payload = _get_json(session, JOBICY_URL, "Jobicy")
+    if payload is None:
+        return []
+    return parse_jobicy_jobs(payload)
+
+
+def fetch_himalayas_jobs(session: requests.Session) -> list[Job]:
+    payload = _get_json(session, HIMALAYAS_URL, "Himalayas")
+    if payload is None:
+        return []
+    return parse_himalayas_jobs(payload)
 
 
 def fetch_all_jobs(session: requests.Session) -> list[Job]:
-    """Fetch both sources independently and de-duplicate by normalised ID."""
-    combined = [*fetch_remotive_jobs(session), *fetch_arbeitnow_jobs(session)]
+    """Fetch every source independently and de-duplicate by normalised ID."""
+    combined = [
+        *fetch_remotive_jobs(session),
+        *fetch_arbeitnow_jobs(session),
+        *fetch_remoteok_jobs(session),
+        *fetch_jobicy_jobs(session),
+        *fetch_himalayas_jobs(session),
+    ]
     jobs: list[Job] = []
     seen_ids: set[str] = set()
     for job in combined:
@@ -811,7 +1058,19 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def _configure_stdio() -> None:
+    """Keep Unicode job titles printable on Windows consoles and piped stdout."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            try:
+                reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
+
+
 def main(argv: Sequence[str] | None = None) -> int:
+    _configure_stdio()
     args = parse_args(argv)
     dry_run: bool = bool(args.dry_run)
     webhook_url = os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
@@ -839,6 +1098,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 nonmatching_ids.append(job.id)
             else:
                 matches.append(result)
+        matches = sort_matches(matches)
 
         selected = matches[:MAX_ALERTS_PER_RUN]
         overflow_count = max(0, len(matches) - len(selected))
