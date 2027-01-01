@@ -1,4 +1,4 @@
-name: Remote Job Watcher
+name: BD & Remote Job Watcher
 
 on:
   schedule:
@@ -37,7 +37,7 @@ jobs:
       - name: Run unit tests
         run: python -m unittest discover -s tests -v
 
-      - name: Check for new remote jobs
+      - name: Check for new BD and remote jobs
         env:
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
         run: |

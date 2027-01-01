@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""Find new entry-level / junior remote jobs and post a digest to Discord.
+"""Find new entry-level / junior BD (Bdjobs) and global remote jobs and post a digest to Discord.
 
-Jobs are fetched from Remotive, Arbeitnow, RemoteOK, Jobicy, and Himalayas,
-filtered locally, and delivered through a single Discord webhook. Only jobs
-that were actually delivered (plus jobs that did not match) are written to
+Jobs are fetched from Bdjobs (Bangladesh onsite, hybrid, remote, and internships)
+plus Remotive, Arbeitnow, RemoteOK, Jobicy, and Himalayas (global remote),
+filtered locally with priority for AI/ML, vibe coding, agentic coding, and
+internships, and delivered through a single Discord webhook. Only jobs that
+were actually delivered (plus jobs that did not match) are written to
 ``seen_jobs.json``.
 """
 
@@ -28,8 +30,28 @@ import requests
 
 SEEN_FILE = Path(__file__).resolve().parent / "seen_jobs.json"
 MAX_SEEN = 1500
-MAX_ALERTS_PER_RUN = 15
+MAX_ALERTS_PER_RUN = 20
 USER_AGENT = "RemoteJobWatcher/1.0 (personal-undergrad-job-alerts)"
+BDJOBS_SEARCH_URL = "https://api.bdjobs.com/Jobs/api/JobSearch/GetJobSearch"
+BDJOBS_DETAILS_URL = "https://api.bdjobs.com/Jobs/api/JobSubsystem/jobDetails"
+BDJOBS_JOB_URL_TEMPLATE = "https://jobs.bdjobs.com/jobdetails/?jobid={job_id}"
+BDJOBS_RESULTS_PER_PAGE = 50
+BDJOBS_MAX_DETAILS_PER_RUN = 40
+BDJOBS_KEYWORDS: tuple[str, ...] = (
+    "AI",
+    "machine learning",
+    "LLM",
+    "generative AI",
+    "agentic",
+    "prompt",
+    "vibe",
+    "python",
+    "developer",
+    "full stack",
+    "data",
+    "intern",
+    "internship",
+)
 REMOTIVE_URL = "https://remotive.com/api/remote-jobs"
 ARBEITNOW_URL = "https://www.arbeitnow.com/api/job-board-api"
 REMOTEOK_URL = "https://remoteok.com/api"
@@ -44,12 +66,17 @@ API_MAX_RETRIES = 3
 MAX_EMBEDS_PER_MESSAGE = 10
 EMBED_TITLE_LIMIT = 256
 EMBED_DESCRIPTION_LIMIT = 4096
+EMBED_FIELD_VALUE_LIMIT = 1024
 DISCORD_EMBED_TOTAL_LIMIT = 6000
-EMBED_COLOR = 0x5865F2
+EMBED_COLOR = 0x5865F2        # Global remote
+EMBED_COLOR_BD = 0x2ECC71     # Bdjobs (Bangladesh)
+EMBED_COLOR_AI = 0x9B59B6     # AI / ML / Agentic highlight
 
 LEVEL_TERMS = (
     "intern",
     "internship",
+    "trainee",
+    "fresher",
     "junior",
     "entry level",
     "entry-level",
@@ -62,7 +89,75 @@ LEVEL_TERMS = (
 )
 
 SKILL_GROUPS: dict[str, tuple[str, ...]] = {
+    "AI / Agentic": (
+        "agentic",
+        "agentic coding",
+        "agentic ai",
+        "ai agent",
+        "ai agents",
+        "multi-agent",
+        "multi agent",
+        "vibe coding",
+        "vibecoding",
+        "vibe-coding",
+        "ai coding",
+        "ai-assisted coding",
+        "ai assisted",
+        "prompt engineering",
+        "prompt engineer",
+        "context engineering",
+        "generative ai",
+        "genai",
+        "gen ai",
+        "llm",
+        "llms",
+        "large language model",
+        "rag",
+        "retrieval augmented",
+        "langchain",
+        "langgraph",
+        "llamaindex",
+        "crewai",
+        "autogen",
+        "openai",
+        "gemini",
+        "anthropic",
+        "claude",
+        "claude code",
+        "cursor",
+        "copilot",
+        "windsurf",
+        "antigravity",
+        "mcp",
+        "model context protocol",
+        "ai automation",
+        "ai workflow",
+        "ai engineer",
+        "ai developer",
+        "ai intern",
+        "applied ai",
+        "chatbot",
+        "ai video",
+        "ai tools",
+    ),
     "ML/Data": (
+        "machine learning",
+        "deep learning",
+        "nlp",
+        "natural language processing",
+        "computer vision",
+        "data science",
+        "data scientist",
+        "data analyst",
+        "scikit-learn",
+        "sklearn",
+        "pandas",
+        "numpy",
+        "mlops",
+        "keras",
+        "opencv",
+        "yolo",
+        "xgboost",
         "fine-tuning",
         "fine tuning",
         "finetuning",
@@ -171,6 +266,7 @@ SKILL_GROUPS: dict[str, tuple[str, ...]] = {
 }
 
 TITLE_ANCHORED_GROUPS = {"Business Development"}
+PRIORITY_AI_CATEGORIES = {"AI / Agentic", "ML/Data"}
 CATEGORY_ORDER = {category: index for index, category in enumerate(SKILL_GROUPS)}
 
 GENERIC_TERMS = {"ai", "search", "audio", "bot", "sql"}
@@ -184,6 +280,11 @@ EXCLUDE_TITLE_TERMS = (
     "manager",
     "director",
     "architect",
+    "legal advisor",
+    "advocate",
+    "lawyer",
+    "meal officer",
+    "meal coordinator",
 )
 
 BLOCKED_LOCATIONS = (
@@ -240,7 +341,7 @@ _TERM_PATTERNS: dict[str, re.Pattern[str]] = {
 
 @dataclass(frozen=True)
 class Job:
-    """A normalised job posting from either supported job board."""
+    """A normalised job posting from any supported job board."""
 
     id: str
     title: str
@@ -251,6 +352,11 @@ class Job:
     description: str
     tags: tuple[str, ...] = ()
     job_types: tuple[str, ...] = ()
+    workplace: str = ""
+    salary: str = ""
+    experience: str = ""
+    deadline: str = ""
+    region: str = "Global"
 
 
 @dataclass(frozen=True)
@@ -408,7 +514,10 @@ def match_job(job: Job) -> MatchResult | None:
     if not matched_skills:
         return None
 
-    level_hits = _matching_terms(searchable, LEVEL_TERMS)
+    level_hits = _matching_terms(
+        _normalise_for_matching(f"{searchable} {job.experience}"),
+        LEVEL_TERMS,
+    )
     level_match = level_hits[0] if level_hits else None
     if level_match is None and len(matched_skills) < 2:
         return None
@@ -423,11 +532,13 @@ def match_job(job: Job) -> MatchResult | None:
 
 
 def sort_matches(matches: Sequence[MatchResult]) -> list[MatchResult]:
-    """Rank matches: level signal first, then category order, then title."""
+    """Rank matches: AI/ML/Agentic priority first, then level signal, then skill richness."""
     return sorted(
         matches,
         key=lambda match: (
+            not any(c in PRIORITY_AI_CATEGORIES for c in match.categories),
             match.level_match is None,
+            -len(match.matched_skills),
             CATEGORY_ORDER.get(match.primary_category, len(CATEGORY_ORDER)),
             match.job.title.lower(),
             match.job.company.lower(),
@@ -452,13 +563,16 @@ def build_session() -> requests.Session:
 
 
 def _get_json(
-    session: requests.Session, url: str, source: str
+    session: requests.Session,
+    url: str,
+    source: str,
+    params: dict[str, Any] | None = None,
 ) -> dict[str, Any] | list[Any] | None:
     """GET a JSON object or array, retrying transient failures up to three times."""
     total_attempts = API_MAX_RETRIES + 1
     for attempt in range(total_attempts):
         try:
-            response = session.get(url, timeout=REQUEST_TIMEOUT)
+            response = session.get(url, params=params, timeout=REQUEST_TIMEOUT)
             status = response.status_code
             if 200 <= status < 300:
                 payload = response.json()
@@ -671,6 +785,194 @@ def parse_himalayas_jobs(payload: Any) -> list[Job]:
     return jobs
 
 
+def _split_csv_tags(raw: Any) -> tuple[str, ...]:
+    cleaned = strip_html(raw)
+    if not cleaned:
+        return ()
+    return tuple(part.strip() for part in cleaned.split(",") if part.strip())
+
+
+def _clean_bdjobs_salary(raw: Any) -> str:
+    salary = strip_html(raw)
+    if not salary or salary in {"--", "-", "N/A", "NA", "0"}:
+        return ""
+    return salary
+
+
+def _normalise_bdjobs_workplace(raw: Any) -> str:
+    value = strip_html(raw).lower()
+    if value in {"home", "work from home", "wfh", "remote"}:
+        return "Work from home"
+    if value == "office":
+        return "Office"
+    if value == "hybrid":
+        return "Hybrid"
+    return strip_html(raw)
+
+
+def _is_bdjobs_title_excluded(title: str) -> bool:
+    normalised = _normalise_for_matching(title)
+    title_for_exclusion = re.sub(r"\blead\s+gen(?:eration)?\b", " ", normalised)
+    return bool(_matching_terms(title_for_exclusion, EXCLUDE_TITLE_TERMS))
+
+
+def parse_bdjobs_jobs(payload: Any) -> list[Job]:
+    """Parse Bdjobs GetJobSearch JSON payload into normalised Job records."""
+    if not isinstance(payload, dict):
+        return []
+    raw_jobs = payload.get("data")
+    if not isinstance(raw_jobs, list):
+        return []
+
+    jobs: list[Job] = []
+    for item in raw_jobs:
+        if not isinstance(item, dict):
+            continue
+        job_id = str(item.get("Jobid") or item.get("JobId") or "").strip()
+        if not job_id:
+            continue
+        url = BDJOBS_JOB_URL_TEMPLATE.format(job_id=job_id)
+        title = strip_html(item.get("jobTitle") or item.get("JobTitle")) or "Untitled role"
+        company = strip_html(item.get("companyName") or item.get("CompnayName")) or "Unknown company"
+        location = strip_html(item.get("location")) or "Bangladesh"
+        desc_parts = [
+            strip_html(item.get("jobDescription")),
+            strip_html(item.get("jobContext")),
+            strip_html(item.get("eduRec")),
+        ]
+        description = " ".join(part for part in desc_parts if part)
+        job_type = strip_html(item.get("JobType"))
+        job_types = (job_type,) if job_type else ()
+        workplace = _normalise_bdjobs_workplace(item.get("WorkPlace"))
+        salary = _clean_bdjobs_salary(item.get("Salary"))
+        experience = strip_html(item.get("experience"))
+        deadline = strip_html(item.get("deadline"))
+
+        jobs.append(
+            Job(
+                id=_make_job_id("bdjobs", job_id, url),
+                title=title,
+                company=company,
+                url=url,
+                location=location,
+                source="Bdjobs",
+                description=description,
+                job_types=job_types,
+                workplace=workplace,
+                salary=salary,
+                experience=experience,
+                deadline=deadline,
+                region="BD",
+            )
+        )
+    return jobs
+
+
+def enrich_bdjobs_job(job: Job, details_payload: Any) -> Job:
+    """Merge Bdjobs jobDetails JSON payload into an existing Job record."""
+    if not isinstance(details_payload, dict):
+        return job
+    items = details_payload.get("data")
+    if not isinstance(items, list) or not items or not isinstance(items[0], dict):
+        return job
+    detail = items[0]
+    if str(detail.get("JobFound", "True")).lower() == "false":
+        return job
+
+    desc_parts = [
+        strip_html(detail.get("JobDescription")),
+        strip_html(detail.get("AdditionJobRequirements")),
+        strip_html(detail.get("Context")),
+        strip_html(detail.get("EducationRequirements")),
+    ]
+    merged_desc = " ".join(part for part in desc_parts if part) or job.description
+    skills = _split_csv_tags(detail.get("SkillsRequired"))
+    suggested = _split_csv_tags(detail.get("SuggestedSkills"))
+    merged_tags = tuple(dict.fromkeys([*job.tags, *skills, *suggested]))
+
+    nature = strip_html(detail.get("JobNature"))
+    job_types = tuple(dict.fromkeys([*job.job_types, *( (nature,) if nature else () )]))
+    workplace = _normalise_bdjobs_workplace(detail.get("JobWorkPlace")) or job.workplace
+    salary = (
+        _clean_bdjobs_salary(detail.get("JobSalaryRangeText"))
+        or _clean_bdjobs_salary(detail.get("JobSalaryRange"))
+        or job.salary
+    )
+    experience = strip_html(detail.get("experience")) or job.experience
+    deadline = strip_html(detail.get("Deadline")) or job.deadline
+    location = strip_html(detail.get("JobLocation")) or job.location
+
+    return Job(
+        id=job.id,
+        title=job.title,
+        company=job.company,
+        url=job.url,
+        location=location,
+        source=job.source,
+        description=merged_desc,
+        tags=merged_tags,
+        job_types=job_types,
+        workplace=workplace,
+        salary=salary,
+        experience=experience,
+        deadline=deadline,
+        region=job.region,
+    )
+
+
+def fetch_bdjobs_jobs(session: requests.Session) -> list[Job]:
+    """Fetch Bangladesh jobs from Bdjobs across AI/ML, coding, skill, and intern keywords."""
+    jobs_by_id: dict[str, Job] = {}
+    for keyword in BDJOBS_KEYWORDS:
+        params = {
+            "isPro": 1,
+            "rpp": BDJOBS_RESULTS_PER_PAGE,
+            "pg": 1,
+            "keyword": keyword,
+        }
+        payload = _get_json(
+            session,
+            BDJOBS_SEARCH_URL,
+            f"Bdjobs ({keyword})",
+            params=params,
+        )
+        if payload is None:
+            continue
+        for job in parse_bdjobs_jobs(payload):
+            if job.id not in jobs_by_id:
+                jobs_by_id[job.id] = job
+    return list(jobs_by_id.values())
+
+
+def enrich_bdjobs_candidates(
+    session: requests.Session,
+    jobs: Sequence[Job],
+    seen_set: set[str],
+) -> list[Job]:
+    """Enrich unseen, non-senior Bdjobs jobs with full details and required skills."""
+    enriched: list[Job] = []
+    details_fetched = 0
+    for job in jobs:
+        if (
+            job.source == "Bdjobs"
+            and job.id not in seen_set
+            and not _is_bdjobs_title_excluded(job.title)
+            and details_fetched < BDJOBS_MAX_DETAILS_PER_RUN
+        ):
+            job_id = job.id.split(":", 1)[1]
+            payload = _get_json(
+                session,
+                BDJOBS_DETAILS_URL,
+                f"Bdjobs details {job_id}",
+                params={"jobId": job_id},
+            )
+            details_fetched += 1
+            if payload is not None:
+                job = enrich_bdjobs_job(job, payload)
+        enriched.append(job)
+    return enriched
+
+
 def fetch_remotive_jobs(session: requests.Session) -> list[Job]:
     payload = _get_json(session, REMOTIVE_URL, "Remotive")
     if payload is None:
@@ -724,6 +1026,7 @@ def fetch_himalayas_jobs(session: requests.Session) -> list[Job]:
 def fetch_all_jobs(session: requests.Session) -> list[Job]:
     """Fetch every source independently and de-duplicate by normalised ID."""
     combined = [
+        *fetch_bdjobs_jobs(session),
         *fetch_remotive_jobs(session),
         *fetch_arbeitnow_jobs(session),
         *fetch_remoteok_jobs(session),
@@ -745,40 +1048,74 @@ def fetch_all_jobs(session: requests.Session) -> list[Job]:
 # ---------------------------------------------------------------------------
 
 
+def _truncate_text(text: str, limit: int) -> str:
+    cleaned = _WHITESPACE_RE.sub(" ", text).strip()
+    if len(cleaned) <= limit:
+        return cleaned
+    return cleaned[: max(0, limit - 3)].rstrip() + "..."
+
+
+def _pick_embed_color(match: MatchResult) -> int:
+    if any(cat in PRIORITY_AI_CATEGORIES for cat in match.categories):
+        return EMBED_COLOR_AI
+    if match.job.region == "BD" or match.job.source == "Bdjobs":
+        return EMBED_COLOR_BD
+    return EMBED_COLOR
+
+
 def build_embed(match: MatchResult) -> dict[str, Any]:
-    """Build one Discord embed within the API's title/description limits."""
+    """Build a structured Discord embed with inline metadata fields."""
     job = match.job
-    tags = " ".join(f"[{category}]" for category in match.categories)
-    skills = ", ".join(match.matched_skills[:6])
-    header_lines = [f"**Tags:** {tags}"]
+    flag = "🇧🇩" if job.region == "BD" or job.source == "Bdjobs" else "🌍"
+    tags = " ".join(f"`{category}`" for category in match.categories)
+    skills = ", ".join(match.matched_skills[:8])
+    description_lines = [f"**Category:** {tags}"]
     if skills:
-        header_lines.append(f"**Matched skills:** {skills}")
-    source_line = f"**Source:** {job.source}"
-    location = _WHITESPACE_RE.sub(" ", job.location).strip() or "Remote"
-
-    # Keep tags, skills, and source visible even if an API returns an
-    # unusually long location; only the location needs truncating in practice.
-    location_value = f"**Location:** {location}"
-    fixed_length = len("\n".join([*header_lines, "**Location:** ", source_line]))
-    available_for_location = EMBED_DESCRIPTION_LIMIT - fixed_length
-    if len(location) > available_for_location:
-        keep = max(0, available_for_location - 3)
-        location_value = f"**Location:** {location[:keep].rstrip()}..."
-
-    description = "\n".join([*header_lines, location_value, source_line])
+        description_lines.append(f"**Matched Skills:** {skills}")
+    description = "\n".join(description_lines)
     if len(description) > EMBED_DESCRIPTION_LIMIT:
         description = description[: EMBED_DESCRIPTION_LIMIT - 3].rstrip() + "..."
 
+    location = _truncate_text(job.location or "Remote", EMBED_FIELD_VALUE_LIMIT)
+    workplace = job.workplace or ("Remote" if job.region != "BD" else "Not specified")
+    level_parts: list[str] = []
+    if match.level_match:
+        level_parts.append(match.level_match.title())
+    if job.experience and job.experience.lower() not in {"na", "n/a", "none"}:
+        level_parts.append(job.experience)
+    level_value = " • ".join(dict.fromkeys(level_parts)) or "Skill match"
+
+    fields: list[dict[str, Any]] = [
+        {"name": "📍 Location", "value": location, "inline": True},
+        {"name": "🏠 Workplace", "value": _truncate_text(workplace, 256), "inline": True},
+        {"name": "🎯 Level / Exp", "value": _truncate_text(level_value, 256), "inline": True},
+    ]
+    if job.salary:
+        fields.append(
+            {"name": "💰 Salary", "value": _truncate_text(job.salary, 256), "inline": True}
+        )
+    if job.deadline:
+        fields.append(
+            {"name": "⏰ Deadline", "value": _truncate_text(job.deadline, 256), "inline": True}
+        )
+    fields.append(
+        {"name": "🔗 Source", "value": job.source, "inline": True}
+    )
+
     return {
-        "title": f"{job.title} — {job.company}"[:EMBED_TITLE_LIMIT],
+        "title": f"{flag} {job.title} — {job.company}"[:EMBED_TITLE_LIMIT],
         "url": job.url,
-        "color": EMBED_COLOR,
+        "color": _pick_embed_color(match),
         "description": description,
+        "fields": fields,
     }
 
 
 def _embed_char_count(embed: dict[str, Any]) -> int:
-    return len(str(embed.get("title", ""))) + len(str(embed.get("description", "")))
+    total = len(str(embed.get("title", ""))) + len(str(embed.get("description", "")))
+    for field in embed.get("fields") or ():
+        total += len(str(field.get("name", ""))) + len(str(field.get("value", "")))
+    return total
 
 
 def chunk_embeds(
@@ -912,8 +1249,21 @@ def send_discord_digest(
                 "allowed_mentions": {"parse": []},
             }
             if chunk_index == 0:
+                bd_count = sum(
+                    1
+                    for m in selected
+                    if m.job.region == "BD" or m.job.source == "Bdjobs"
+                )
+                global_count = len(selected) - bd_count
+                ai_count = sum(
+                    1
+                    for m in selected
+                    if any(c in PRIORITY_AI_CATEGORIES for c in m.categories)
+                )
                 payload["content"] = (
-                    f"Found **{len(selected)}** new matching remote job(s):"
+                    f"🚀 Found **{len(selected)}** new matching job(s) "
+                    f"(🇧🇩 **{bd_count}** Bdjobs • 🌍 **{global_count}** Global Remote • "
+                    f"🤖 **{ai_count}** AI/ML/Agentic):"
                 )
 
             if not _post_discord_chunk(active_session, webhook_url, payload):
@@ -1018,9 +1368,17 @@ def _print_dry_run(
     def print_match(index: int, match: MatchResult) -> None:
         tags = " ".join(f"[{category}]" for category in match.categories)
         job = match.job
+        flag = "BD" if job.region == "BD" or job.source == "Bdjobs" else "GLOBAL"
         skills = ", ".join(match.matched_skills[:6])
-        print(f"{index}. {tags} {job.title} — {job.company}")
-        print(f"   Source: {job.source} | Location: {job.location}")
+        meta = [f"Source: {job.source}", f"Location: {job.location}"]
+        if job.workplace:
+            meta.append(f"Workplace: {job.workplace}")
+        if job.salary:
+            meta.append(f"Salary: {job.salary}")
+        if job.deadline:
+            meta.append(f"Deadline: {job.deadline}")
+        print(f"{index}. [{flag}] {tags} {job.title} — {job.company}")
+        print(f"   {' | '.join(meta)}")
         print(f"   Matched skills: {skills}")
         print(f"   URL: {job.url}")
 
@@ -1088,6 +1446,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     with build_session() as session:
         jobs = fetch_all_jobs(session)
+        jobs = enrich_bdjobs_candidates(session, jobs, seen_set)
         unseen_jobs = [job for job in jobs if job.id not in seen_set]
 
         matches: list[MatchResult] = []

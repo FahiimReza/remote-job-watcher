@@ -136,7 +136,7 @@ class LocationTests(unittest.TestCase):
 
 
 class SortTests(unittest.TestCase):
-    def test_level_signal_sorts_before_category_priority(self) -> None:
+    def test_ai_priority_sorts_before_non_ai_level_signal(self) -> None:
         with_level = jw.MatchResult(
             job=make_job("BD Rep", job_id="test:2"),
             categories=("Business Development",),
@@ -149,8 +149,12 @@ class SortTests(unittest.TestCase):
             matched_skills=("pytorch", "transformers"),
             level_match=None,
         )
-        ordered = jw.sort_matches([no_level, with_level])
-        self.assertEqual(ordered[0].job.id, "test:2")
+        ordered = jw.sort_matches([with_level, no_level])
+        self.assertEqual(ordered[0].job.id, "test:3")
+
+    def test_legal_and_meal_false_positives_are_excluded(self) -> None:
+        self.assertIsNone(jw.match_job(make_job("Legal Advisor", "LLM degree required")))
+        self.assertIsNone(jw.match_job(make_job("MEAL Officer", "Monitoring and evaluation")))
 
     def test_same_signal_prefers_earlier_category(self) -> None:
         tech = jw.MatchResult(
@@ -334,6 +338,132 @@ class ParserTests(unittest.TestCase):
             jobs = jw.fetch_arbeitnow_jobs(mock.sentinel.session)
         self.assertEqual(len(jobs), jw.ARBEITNOW_MAX_PAGES)
         self.assertEqual(get_json.call_count, jw.ARBEITNOW_MAX_PAGES)
+
+
+class BdjobsAndAITests(unittest.TestCase):
+    def test_parse_bdjobs_jobs_maps_fields(self) -> None:
+        payload = {
+            "data": [
+                {
+                    "Jobid": "1570194",
+                    "jobTitle": "Applied AI Engineer",
+                    "companyName": "Envobyte Ltd.",
+                    "location": "Anywhere in Bangladesh",
+                    "deadline": "Jan 22, 2027",
+                    "experience": "1 to 2 years",
+                    "JobType": "FullTime",
+                    "WorkPlace": "Home",
+                    "Salary": "--",
+                    "jobDescription": "<p>Build LLM agents</p>",
+                    "eduRec": "<p>BSc in CSE</p>",
+                }
+            ]
+        }
+        jobs = jw.parse_bdjobs_jobs(payload)
+        self.assertEqual(len(jobs), 1)
+        job = jobs[0]
+        self.assertEqual(job.id, "bdjobs:1570194")
+        self.assertEqual(job.source, "Bdjobs")
+        self.assertEqual(job.region, "BD")
+        self.assertEqual(job.workplace, "Work from home")
+        self.assertEqual(job.salary, "")
+        self.assertEqual(job.deadline, "Jan 22, 2027")
+        self.assertEqual(job.url, "https://jobs.bdjobs.com/jobdetails/?jobid=1570194")
+
+    def test_enrich_bdjobs_job_merges_skills_and_metadata(self) -> None:
+        base = jw.Job(
+            id="bdjobs:1570194",
+            title="Applied AI Engineer",
+            company="Envobyte Ltd.",
+            url="https://jobs.bdjobs.com/jobdetails/?jobid=1570194",
+            location="Bangladesh",
+            source="Bdjobs",
+            description="",
+            region="BD",
+        )
+        details = {
+            "data": [
+                {
+                    "JobFound": "True",
+                    "JobDescription": "<p>Build agentic coding workflows with Python.</p>",
+                    "SkillsRequired": "Python, PyTorch, Generative AI",
+                    "SuggestedSkills": "LangChain",
+                    "JobNature": "Full Time",
+                    "JobWorkPlace": "Work from home",
+                    "JobSalaryRangeText": "Tk. 40000 - 60000 (Monthly)",
+                    "Deadline": "Jan 22, 2027",
+                    "JobLocation": "Dhaka",
+                }
+            ]
+        }
+        enriched = jw.enrich_bdjobs_job(base, details)
+        self.assertIn("LangChain", enriched.tags)
+        self.assertIn("PyTorch", enriched.tags)
+        self.assertEqual(enriched.salary, "Tk. 40000 - 60000 (Monthly)")
+        self.assertEqual(enriched.location, "Dhaka")
+        self.assertEqual(enriched.workplace, "Work from home")
+
+    def test_agentic_and_vibecoding_roles_match_ai_category(self) -> None:
+        job = make_job(
+            "AI Vibe Coding Intern",
+            "Work on agentic coding, prompt engineering, and Claude Code workflows.",
+            location="Dhaka",
+            source="Bdjobs",
+        )
+        result = jw.match_job(job)
+        self.assertIsNotNone(result)
+        assert result is not None
+        self.assertEqual(result.primary_category, "AI / Agentic")
+        self.assertEqual(result.level_match, "intern")
+
+    def test_ai_category_sorts_before_fullstack_same_level(self) -> None:
+        fullstack = jw.MatchResult(
+            job=make_job("Full-Stack Intern", job_id="test:fs"),
+            categories=("Full-Stack",),
+            matched_skills=("react",),
+            level_match="intern",
+        )
+        ai = jw.MatchResult(
+            job=make_job("AI Engineer Intern", job_id="test:ai"),
+            categories=("AI / Agentic",),
+            matched_skills=("llm",),
+            level_match="intern",
+        )
+        ordered = jw.sort_matches([fullstack, ai])
+        self.assertEqual(ordered[0].job.id, "test:ai")
+
+    def test_build_embed_has_structured_fields_and_bd_flag(self) -> None:
+        job = jw.Job(
+            id="bdjobs:42",
+            title="AI Engineer Intern",
+            company="Dhaka AI",
+            url="https://jobs.bdjobs.com/jobdetails/?jobid=42",
+            location="Dhaka",
+            source="Bdjobs",
+            description="agentic coding and python",
+            workplace="Office",
+            salary="Tk. 15000 (Monthly)",
+            deadline="Jan 30, 2027",
+            experience="Fresher",
+            region="BD",
+        )
+        result = jw.match_job(job)
+        self.assertIsNotNone(result)
+        assert result is not None
+        embed = jw.build_embed(result)
+        self.assertTrue(embed["title"].startswith("🇧🇩 "))
+        self.assertEqual(embed["color"], jw.EMBED_COLOR_AI)
+        self.assertIn("\n", embed["description"])
+        field_names = [f["name"] for f in embed["fields"]]
+        self.assertIn("📍 Location", field_names)
+        self.assertIn("🏠 Workplace", field_names)
+        self.assertIn("💰 Salary", field_names)
+        self.assertIn("⏰ Deadline", field_names)
+        self.assertIn("🔗 Source", field_names)
+        self.assertGreater(
+            jw._embed_char_count(embed),
+            len(embed["title"]) + len(embed["description"]),
+        )
 
 
 class SeenStateTests(unittest.TestCase):

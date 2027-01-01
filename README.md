@@ -1,9 +1,10 @@
-# Remote Job Watcher
+# BD & Remote Job Watcher
 
-A Discord-only job watcher that runs for free in GitHub Actions. Every 6 hours it checks [Remotive](https://remotive.com/api/remote-jobs), [Arbeitnow](https://www.arbeitnow.com/api/job-board-api), [RemoteOK](https://remoteok.com/api), [Jobicy](https://jobicy.com/api/v2/remote-jobs), and [Himalayas](https://himalayas.app/jobs/api) for new remote roles, keeps entry-level / junior technical and business-development matches, and posts them to a Discord webhook.
+A Discord-only job watcher that runs for free in GitHub Actions. Every 6 hours it checks **[Bdjobs](https://bdjobs.com/)** (Bangladesh onsite, hybrid, remote, and internships) plus [Remotive](https://remotive.com/api/remote-jobs), [Arbeitnow](https://www.arbeitnow.com/api/job-board-api), [RemoteOK](https://remoteok.com/api), [Jobicy](https://jobicy.com/api/v2/remote-jobs), and [Himalayas](https://himalayas.app/jobs/api) for new roles, prioritizing **AI/ML, vibe coding, agentic coding, and internships**, and posts structured embeds to a Discord webhook.
 
 - Discord is the only notification channel; no email or other chat-platform integrations.
-- At most **15 job alerts per run**, picked from level-signalled matches first, then category order, sent in Discord-safe batches of **10 embeds** per webhook message.
+- **BD + Global**: Bdjobs covers Bangladesh onsite, hybrid, remote/WFH, and intern listings; the 5 global boards continue to deliver remote roles worldwide.
+- At most **20 job alerts per run**, picked from level-signalled matches first, then AI/ML/Agentic & category priority, sent in Discord-safe batches of **10 embeds** per webhook message.
 - Only non-matching jobs and successfully delivered matches are saved to `seen_jobs.json`; overflow matches are retried on a later run.
 - Free to run: public repositories get unlimited GitHub Actions minutes; private repositories use the monthly free allowance.
 
@@ -78,13 +79,15 @@ After that, the workflow runs automatically at minute 55 of every 6th hour (`55 
 A job is alerted when all of the following are true:
 
 1. Its title does **not** contain `senior`, `sr`, `staff`, `principal`, `lead`, `manager`, `director`, or `architect`. (`lead` inside `lead generation` / `lead gen` is a BD skill, not a seniority title and is not excluded.)
-2. Its location is **not** restricted to a blocked region (`us`, `usa`, `united states`, `uk`, `united kingdom`, `canada`, `eu`, `europe`, `european union`, `germany`, `emea`). Location strings are split into components, neutral words such as `remote` and `only` are stripped, worldwide / global strings always pass, and a role is blocked when every listed component is a blocked region (so `USA, Canada, USA timezones` is blocked, `Europe, Asia` is not).
-3. Its title, tags, job types, or description match at least one non-generic skill from the ML/Data, Full-Stack, Automation, Audio/AI, Entry-Tech, or Business Development groups. The Business Development group must be anchored by a hit in the title, tags, or job types; description matches alone cannot add that tag.
-4. It also has a level signal (`intern`, `internship`, `junior`, `entry level`, `entry-level`, `associate`, `representative`, `part-time`, `part time`, `freelance`, `contract`) **or** matches at least two specific skills.
+2. Its location is **not** restricted to a blocked region (`us`, `usa`, `united states`, `uk`, `united kingdom`, `canada`, `eu`, `europe`, `european union`, `germany`, `emea`). Bangladesh locations from Bdjobs (`Dhaka`, `Anywhere in Bangladesh`, etc.) always pass.
+3. Its title, tags, job types, or description match at least one non-generic skill from the **AI / Agentic**, **ML/Data**, Full-Stack, Automation, Audio/AI, Entry-Tech, or Business Development groups. The Business Development group must be anchored by a hit in the title, tags, or job types; description matches alone cannot add that tag.
+4. It also has a level signal (`intern`, `internship`, `trainee`, `fresher`, `junior`, `entry level`, `entry-level`, `associate`, `representative`, `part-time`, `part time`, `freelance`, `contract`) **or** matches at least two specific skills.
 
-Generic keywords (`ai`, `search`, `audio`, `bot`, `sql`) never count toward the skill threshold. Arbeitnow pages are followed up to 5 pages (1,500 newest jobs) and only jobs the API marks as remote are considered. Every job URL must start with `http://` or `https://`.
+Generic keywords (`ai`, `search`, `audio`, `bot`, `sql`) never count toward the skill threshold. Bdjobs is queried across targeted keywords (`AI`, `machine learning`, `LLM`, `generative AI`, `agentic`, `prompt`, `vibe`, `python`, `developer`, `full stack`, `data`, `intern`, `internship`), and unseen non-senior Bdjobs listings are enriched via `jobDetails` to pull full descriptions, required skills, salary, workplace, and deadline.
 
-Before the 15-per-run cap is applied, matches are sorted: jobs with a level signal first, then by category order (ML/Data → Full-Stack → Automation → Audio/AI → Entry-Tech → Business Development), then title and company.
+Before the 20-per-run cap is applied, matches are sorted: AI/ML/Agentic matches first, then jobs with a level signal (intern, junior, fresher, associate, etc.), then highest matched skill count, then category order (`AI / Agentic` → `ML/Data` → `Full-Stack` → `Automation` → `Audio/AI` → `Entry-Tech` → `Business Development`), then title and company.
+
+Each Discord embed is color-coded (purple for AI/ML/Agentic, green for Bdjobs, blurple for global remote), prefixed with `🇧🇩` or `🌍`, and includes inline fields for Location, Workplace, Level / Exp, Salary (when listed), Deadline (when listed), and Source.
 
 Note: Remotive's free API currently returns only its 10 most recent jobs (delayed 24h), so most coverage comes from the other four sources.
 
